@@ -17,6 +17,101 @@ import math
 import os
 import sys
 
+from core import (
+    ERROR_CONNECTION, ERROR_INVALID, ERROR_TIMEOUT, build_messages, calculate,
+    chat as ollama_chat, is_time_question as detect_time_question, list_local_models,
+    local_datetime_text, local_now,
+)
+from strings import build_system_prompt, get_string, next_language, normalize_language
+from tts import TTSManager, DEFAULT_RATE, DEFAULT_VOLUME, RATE_MIN, RATE_MAX, clamp
+from stt import (
+    STTManager, STTState, DEFAULT_HOTKEY, DEFAULT_SILENCE_TIMEOUT,
+    compute_rms, compute_waveform_bars, format_transcription
+)
+from history_lock import HistoryInUseError, HistoryLock
+from markdown_render import render_markdown, plain_text
+from exporter import (
+    ConversationExporter, extract_chat_metadata, sanitize_filename
+)
+from personas import Persona, PersonaManager, BUILTIN_PERSONAS
+from vault import VaultManager
+from arena import ArenaSession, ArenaMetric
+
+APP_TITLE = "JUGNU | Just an Unusually Genius Neural Utility"
+HISTORY_FILE = "jugnu_history.json"
+SETTINGS_FILE = "jugnu_settings.json"
+MAX_LIST_TITLE = 34    # longer chat titles are shortened with "…" in the sidebar list
+MAX_TITLE_LENGTH = 60  # longest title a user can give a chat
+# Markdown styles that indent their lines; bubbles get a few extra columns so those lines do not wrap early.
+INDENT_TAGS = ("code", "codehead", "quote") + tuple("li%d" % n for n in range(5))
+
+
+LIGHT = {
+    "bg": "#F7F4FF", "sidebar": "#EEE8FF", "panel": "#FFFFFF",
+    "text": "#27213B", "muted": "#756B91", "accent": "#8B5CF6",
+    "accent2": "#EC4899", "user": "#E3DCFF", "assistant": "#F0EAFB",
+    "entry": "#FFFFFF", "border": "#D9CFF5", "danger": "#FCE7F3",
+    "code": "#FFFFFF", "inline_code": "#E2D9F7"
+}
+DARK = {
+    "bg": "#191728", "sidebar": "#211D35", "panel": "#28223D",
+    "text": "#F4EEFF", "muted": "#B7A9D8", "accent": "#8B6CF0",
+    "accent2": "#D946A6", "user": "#34365A", "assistant": "#2A2440",
+    "entry": "#2A2440", "border": "#463A66", "danger": "#4B2A40",
+    "code": "#17142A", "inline_code": "#3A3157"
+}
+
+def message_time_text():
+    return local_now().strftime("%I:%M %p")
+
+
+class FlatButton(tk.Label):
+    """A tk.Label that behaves like a tk.Button.
+
+    On macOS, Tk draws tk.Button with the native Aqua style and ignores bg and
+    activebackground, so themed buttons (white text) become unreadable. A Label
+    respects every colour option, so it is used as the button there instead.
+    It accepts the same options as tk.Button, including command and state.
+    """
+
+    def __init__(self, master=None, command=None, **kwargs):
+        super().__init__(master, **kwargs)
+        self._command = command
+        self._pressed = False
+        # Class-level bindings live in their own bindtag, so a widget's own
+        # bind("<Enter>", ...) (like the Copy button's hover) does not replace them.
+        self.bindtags((self.bindtags()[0], "FlatButton") + self.bindtags()[1:])
+        if not self.bind_class("FlatButton"):
+            self.bind_class("FlatButton", "<Enter>", FlatButton._on_enter)
+            self.bind_class("FlatButton", "<Leave>", FlatButton._on_leave)
+            self.bind_class("FlatButton", "<ButtonPress-1>", FlatButton._on_press)
+            self.bind_class("FlatButton", "<ButtonRelease-1>", FlatButton._on_release)
+
+    def configure(self, cnf=None, **kwargs):
+        if "command" in kwargs:
+            self._command = kwargs.pop("command")
+        if cnf is None and not kwargs:
+            return super().configure()
+        return super().configure(cnf, **kwargs)
+
+    config = configure
+
+    def invoke(self):
+        if str(self["state"]) != "disabled" and self._command:
+            return self._command()
+
+    @staticmethod
+    def _on_enter(event):
+        widget = event.widget
+        if str(widget["state"]) != "disabled":
+            widget.configure(state="active")  # shows activebackground / activeforeground
+
+    @staticmethod
+    def _on_leave(event):
+        widget = event.widget
+        widget._pressed = False
+        if str(widget["state"]) != "disabled":
+            widget.configure(state="normal")
 from PySide6.QtCore import QEvent, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase, QKeySequence, QPixmap, QShortcut, QTextOption
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
@@ -28,6 +123,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QF
 import jugnu_core as core
 from analytics import InferenceMetrics
 from automation_dialog import AutomationDialog
+from conversation_tree import ConversationTree
 from command_palette import Command, CommandPaletteDialog, CommandRegistry, ShortcutsHelpDialog
 from context_ingest import (
     AttachedDocument,
@@ -124,6 +220,16 @@ class FlatButton(tk.Label):
         widget._pressed = False
         if str(widget["state"]) != "disabled":
             widget.configure(state="normal")
+
+    @staticmethod
+    def _on_release(event):
+        widget = event.widget
+        inside = 0 <= event.x < widget.winfo_width() and 0 <= event.y < widget.winfo_height()
+        if widget._pressed and inside:
+            widget._pressed = False
+            widget.invoke()
+        widget._pressed = False
+
 from export_manager import export_chat
 from history_lock import HistoryInUseError, HistoryLock
 from markdown_render import plain_text, render_html
@@ -147,16 +253,7 @@ from tts import RATE_MAX, RATE_MIN, TTSManager
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUBBLE_PT = 10        # chat text size, in points
 COPY_TEXT = "⧉ Copy"
-COPIED_TEXT = "✓ Copied!"
-
-    @staticmethod
-    def _on_release(event):
-        widget = event.widget
-        inside = 0 <= event.x < widget.winfo_width() and 0 <= event.y < widget.winfo_height()
-        if widget._pressed and inside:
-            widget._pressed = False
-            widget.invoke()
-        widget._pressed = False
+COPIED_TEXT = "✓ Copied!" 
 
 
 # tk.Button keeps the native look elsewhere; on macOS it ignores the theme colours.
@@ -390,6 +487,221 @@ class JugnuApp:
         self.persona_manager = PersonaManager()
         self.current_persona_id = "default"
         self.persona_win = None
+        self.arena_win = None
+        self.arena_session = None
+
+        self.build_ui()
+        self.bind_hotkeys()
+        self.root.bind_all("<Key>", lambda _e: getattr(self, "vault", None) and self.vault.record_activity(), add="+")
+        self.root.bind_all("<ButtonPress>", lambda _e: getattr(self, "vault", None) and self.vault.record_activity(), add="+")
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+            self.current_persona_id = self.chats[-1].get("persona_id", "default")
+
+        self.build_ui()
+        self.bind_hotkeys()
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+            self.current_persona_id = self.chats[-1].get("persona_id", "default")
+        else:
+            self.make_draft()
+        self.apply_language()
+        self.apply_theme()
+        self.update_persona_ui()
+        self.update_vault_ui()
+        self.arena_btn.configure(text=self.t("arena_btn"))
+
+    def load_stt_prefs(self):
+        auto_punct = True
+        silence_detect = True
+        silence_timeout = DEFAULT_SILENCE_TIMEOUT
+        noise_suppress = True
+        hotkey = DEFAULT_HOTKEY
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if "stt_auto_punctuate" in data:
+                auto_punct = bool(data["stt_auto_punctuate"])
+            if "stt_silence_detection" in data:
+                silence_detect = bool(data["stt_silence_detection"])
+            if "stt_silence_timeout" in data and isinstance(data["stt_silence_timeout"], (int, float)):
+                silence_timeout = max(0.5, min(5.0, float(data["stt_silence_timeout"])))
+            if "stt_noise_suppression" in data:
+                noise_suppress = bool(data["stt_noise_suppression"])
+            if "stt_hotkey" in data and isinstance(data["stt_hotkey"], str) and data["stt_hotkey"].strip():
+                hotkey = data["stt_hotkey"].strip()
+        except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
+            pass
+        return auto_punct, silence_detect, silence_timeout, noise_suppress, hotkey
+
+    def save_settings(self):
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump({
+                    "dark_mode": self.dark_mode,
+                    "voice_enabled": self.voice_enabled,
+                    "language": self.language,
+                    "voice_rate": self.voice_rate,
+                    "voice_volume": self.voice_volume,
+                    "voice_id": self.voice_id,
+                    "stt_auto_punctuate": getattr(self, "stt_auto_punctuate", True),
+                    "stt_silence_detection": getattr(self, "stt_silence_detection", True),
+                    "stt_silence_timeout": getattr(self, "stt_silence_timeout", DEFAULT_SILENCE_TIMEOUT),
+                    "stt_noise_suppression": getattr(self, "stt_noise_suppression", True),
+                    "stt_hotkey": getattr(self, "stt_hotkey", DEFAULT_HOTKEY),
+                }, f)
+        except OSError:
+            pass
+        self.build_ui()
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+        else:
+            self.make_draft()
+        self.apply_theme()
+        self.apply_language()
+
+        self.resize_timer = QTimer(self, singleShot=True, interval=60)
+        self.resize_timer.timeout.connect(self.fit_bubbles)
+        self.speech_timer = QTimer(self, interval=200)
+        self.speech_timer.timeout.connect(self.poll_speech)
+        self.speech_timer.start()
+        QTimer.singleShot(250, self, self.warm_up)
+
+    # ---------- Layout ----------
+    def build_ui(self):
+        # Visible text is filled in by apply_language(), so it can be switched at runtime.
+        self.main = tk.Frame(self.root)
+        self.main.pack(fill="both", expand=True)
+
+        self.sidebar = tk.Frame(self.main, width=230)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        self.brand = tk.Label(self.sidebar, text="🤖  JUGNU", font=("Segoe UI", 22, "bold"),
+                              anchor="w", padx=18, pady=18)
+        self.brand.pack(fill="x")
+        self.tagline = tk.Label(self.sidebar, text="Just an Unusually Genius\nNeural Utility",
+                                font=("Segoe UI", 9), justify="left", anchor="w", padx=20)
+        self.tagline.pack(fill="x", pady=(0, 18))
+
+        self.new_btn = Button(self.sidebar, command=self.new_chat,
+                                 font=("Segoe UI", 10, "bold"), relief="flat", pady=12)
+        self.new_btn.pack(fill="x", padx=12, pady=(0, 18))
+
+        self.history_label = tk.Label(self.sidebar, font=("Segoe UI", 9, "bold"),
+                                      anchor="w", padx=18)
+        self.history_label.pack(fill="x")
+
+        self.history_list = tk.Listbox(self.sidebar, relief="flat", borderwidth=0,
+                                       font=("Segoe UI", 9), activestyle="none")
+        self.history_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self.history_list.bind("<<ListboxSelect>>", self.select_chat)
+        self.history_list.bind("<Button-3>", self.show_chat_menu)  # right-click (Windows / Linux)
+        self.history_list.bind("<Button-2>", self.show_chat_menu)  # right-click (macOS)
+
+        self.clear_btn = Button(self.sidebar, command=self.clear_chat,
+                                   relief="flat", pady=10)
+        self.clear_btn.pack(fill="x", padx=12, pady=(4, 8))
+        self.voice_btn = Button(self.sidebar, command=self.toggle_voice,
+                                   relief="flat", pady=10)
+        self.voice_btn.pack(fill="x", padx=12, pady=(0, 8))
+        if not self.tts.available:
+            self.voice_btn.configure(state="disabled")  # pyttsx3 not installed
+        self.voice_settings_btn = Button(self.sidebar, command=self.open_voice_settings,
+                                            relief="flat", pady=10)
+        self.voice_settings_btn.pack(fill="x", padx=12, pady=(0, 8))
+        if not (self.tts.available or self.stt.has_mic or self.stt.has_recognizer):
+            self.voice_settings_btn.configure(state="disabled")
+        self.persona_studio_btn = Button(self.sidebar, command=self.open_persona_studio,
+                                         relief="flat", pady=10)
+        self.persona_studio_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.vault_btn = Button(self.sidebar, command=self.open_vault_dialog,
+                                relief="flat", pady=10)
+        self.vault_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.arena_btn = Button(self.sidebar, command=self.open_arena_dialog,
+                                relief="flat", pady=10)
+        self.arena_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.language_btn = Button(self.sidebar, command=self.toggle_language,
+                                      relief="flat", pady=10)
+        self.language_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.theme_btn = Button(self.sidebar, command=self.toggle_theme,
+                                   relief="flat", pady=10)
+        self.theme_btn.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.content = tk.Frame(self.main)
+        self.content.pack(side="left", fill="both", expand=True)
+
+        self.header = tk.Frame(self.content, height=64)
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        self.header_title = tk.Label(self.header, font=("Segoe UI", 15, "bold"),
+                                     anchor="w", padx=22)
+        self.header_title.pack(side="left", fill="y")
+        self.status = tk.Label(self.header, font=("Segoe UI", 9, "bold"),
+                               anchor="e", padx=18)
+        self.status.pack(side="right", fill="y")
+        self.export_btn = Button(self.header, command=self.open_export_dialog,
+                                 relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        self.export_btn.pack(side="right", padx=(0, 8), pady=14)
+        self.persona_header_btn = Button(self.header, command=self.show_persona_quick_menu,
+                                         relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        self.persona_header_btn.pack(side="right", padx=(0, 8), pady=14)
+        # Shown only while speech is playing (see poll_speech); packed after status, so it sits left of it.
+        self.stop_btn = Button(self.header, text="⏹  Stop", command=self.stop_speaking,
+                                  relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+
+        self.chat_area = tk.Frame(self.content)
+        self.chat_area.pack(fill="both", expand=True, padx=12, pady=12)
+        self.canvas = tk.Canvas(self.chat_area, highlightthickness=0)
+        self.scrollbar = tk.Scrollbar(self.chat_area, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.messages_frame = tk.Frame(self.canvas)
+        self.canvas_window = self.canvas.create_window((0, 0), window=self.messages_frame, anchor="nw")
+        self.messages_frame.bind("<Configure>", self.on_frame_configure)
+        self.canvas.bind("<Configure>", self.on_canvas_configure)
+        self.canvas.bind_all("<MouseWheel>", self.on_mousewheel)
+        self.canvas.bind_all("<Button-4>", self.on_mousewheel)
+        self.canvas.bind_all("<Button-5>", self.on_mousewheel)
+
+        self.bottom = tk.Frame(self.content)
+        self.bottom.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.hud_container = tk.Frame(self.bottom)
+        self.waveform_hud = WaveformHUD(self.hud_container, on_cancel=self.cancel_dictation)
+        self.waveform_hud.pack(fill="x", expand=True)
+
+        self.input_row = tk.Frame(self.bottom)
+        self.input_row.pack(fill="x", expand=True)
+
+        self.input_box = tk.Text(self.input_row, height=2, wrap="word", font=("Segoe UI", 11),
+                                 relief="flat", padx=10, pady=10, undo=True)
+        self.input_box.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.input_box.bind("<Control-Return>", self.send_message)
+        self.input_box.bind("<Return>", self.send_message)
+        self.input_box.bind("<Shift-Return>", lambda event: None)
+
+        self.mic_btn = Button(self.input_row, command=self.toggle_dictation,
+                              relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=12)
+        self.mic_btn.pack(side="right", padx=(0, 8))
+        self.mic_btn.bind("<ButtonPress-1>", self.on_mic_btn_press)
+        self.mic_btn.bind("<ButtonRelease-1>", self.on_mic_btn_release)
+
+        self.send_btn = Button(self.input_row, command=self.send_message,
+                               relief="flat", font=("Segoe UI", 10, "bold"), padx=18, pady=12)
+        self.send_btn.pack(side="right")
+
+    def on_frame_configure(self, _event=None):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def on_canvas_configure(self, event):
+        self.canvas.itemconfigure(self.canvas_window, width=event.width)
+        if event.width == self.canvas_width:
+            return
+        self.canvas_width = event.width
+        self.reflow_bubbles()
+
 
         self.build_ui()
         self.bind_hotkeys()
@@ -430,6 +742,69 @@ class JugnuApp:
         self.root.after(250, self.warm_up)
         self.poll_speech()
         self.poll_stt()
+        self.poll_vault()
+        if self.vault.is_vault_enabled() and self.vault.is_locked:
+            self.root.after(350, self.open_unlock_vault_dialog)
+
+    def load_history(self):
+        """Load valid, non-empty conversations from the history file or vault."""
+        try:
+            if getattr(self, "vault", None) and self.vault.is_vault_enabled():
+                if self.vault.is_locked or not self.vault.current_passphrase:
+                    return []
+                data = self.vault.load_chats()
+            else:
+                with open(HISTORY_FILE, "r", encoding="utf-8") as history_file:
+                    data = json.load(history_file)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return []
+
+        if not isinstance(data, list):
+            return []
+
+        valid_chats = []
+        for chat in data:
+            if not isinstance(chat, dict):
+                continue
+            messages = chat.get("messages")
+            if not isinstance(messages, list):
+                continue
+            has_text = any(
+                isinstance(message, dict)
+                and message.get("role") in ("user", "assistant")
+                and isinstance(message.get("content"), str)
+                and message["content"].strip()
+                for message in messages
+            )
+            if has_text:
+                valid_chats.append(chat)
+
+        return valid_chats
+
+    def save_history(self):
+        """Save non-empty conversations atomically to avoid partial JSON files."""
+        saved_chats = [
+            chat for chat in self.chats
+            if isinstance(chat, dict)
+            and isinstance(chat.get("messages"), list)
+            and any(
+                isinstance(message, dict)
+                and message.get("role") in ("user", "assistant")
+                and isinstance(message.get("content"), str)
+                and message["content"].strip()
+                for message in chat["messages"]
+            )
+        ]
+
+        if getattr(self, "vault", None) and self.vault.is_vault_enabled():
+            if not self.vault.is_locked and self.vault.current_passphrase:
+                try:
+                    self.vault.save_chats(saved_chats)
+                except Exception as error:
+                    self.set_status("status_save_error", error=error)
+            return
+
+        core.save_history(HISTORY_FILE, saved_chats)
 
 def load_stylesheet(dark_mode):
     """The whole theme: dark.qss or light.qss, from beside this file."""
@@ -483,6 +858,34 @@ class InputBox(QPlainTextEdit):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
             self.submitted.emit()
             return
+        if event.matches(QKeySequence.Paste):
+            try:
+                clipboard = QApplication.clipboard()
+                mime = clipboard.mimeData()
+                if mime and mime.hasImage():
+                    qimg = clipboard.image()
+                    if not qimg.isNull():
+                        from PySide6.QtCore import QBuffer, QIODevice
+                        buf = QBuffer()
+                        buf.open(QIODevice.WriteOnly)
+                        qimg.save(buf, "PNG")
+                        img_bytes = bytes(buf.data())
+                        buf.close()
+                        from multimodal import process_and_encode_image
+                        b64, (w, h) = process_and_encode_image(img_bytes)
+                        win = self.window()
+                        if hasattr(win, "attached_images"):
+                            idx = len(win.attached_images) + 1
+                            win.attached_images.append({
+                                "name": f"clipboard_image_{idx}.png",
+                                "base64": b64,
+                                "width": w,
+                                "height": h,
+                            })
+                            win.render_attachment_chips()
+                            return
+            except Exception:
+                pass
         super().keyPressEvent(event)
 
 
@@ -524,10 +927,12 @@ class BubbleText(QTextBrowser):
 class Bubble(QFrame):
     """One chat message: name, time, Copy (and Read aloud for replies) above the text."""
 
-    def __init__(self, app, role, text, timestamp=None, metrics=None):
+    def __init__(self, app, role, text, timestamp=None, metrics=None, node_id=None, siblings_info=(0, 1, [])):
         super().__init__()
         self.app, self.text = app, text
         self.metrics = metrics
+        self.node_id = node_id
+        self.siblings_info = siblings_info
         is_user = role == "user"
         self.setObjectName("bubble")
         self.setProperty("role", "user" if is_user else "assistant")
@@ -547,7 +952,47 @@ class Bubble(QFrame):
             self.time_label = QLabel(timestamp)
             self.time_label.setObjectName("bubbleTime")
             header.addWidget(self.time_label)
+
+        # Alternative Response Pagination: ◀ 1 / 2 ▶
+        curr_idx, total_siblings, _ = siblings_info
+        self.page_controls = []
+        if total_siblings > 1 and node_id:
+            header.addSpacing(6)
+            self.prev_btn = self.small_button("◀", lambda: app.switch_message_branch(app.current_id, node_id, curr_idx - 1))
+            self.prev_btn.setEnabled(curr_idx > 0)
+            self.prev_btn.setToolTip(app.t("branch_prev_tooltip"))
+            header.addWidget(self.prev_btn)
+
+            self.page_lbl = QLabel(f"{curr_idx + 1}/{total_siblings}")
+            self.page_lbl.setObjectName("bubbleTime")
+            header.addWidget(self.page_lbl)
+
+            self.next_btn = self.small_button("▶", lambda: app.switch_message_branch(app.current_id, node_id, curr_idx + 1))
+            self.next_btn.setEnabled(curr_idx < total_siblings - 1)
+            self.next_btn.setToolTip(app.t("branch_next_tooltip"))
+            header.addWidget(self.next_btn)
+            self.page_controls.extend([self.prev_btn, self.page_lbl, self.next_btn])
+
         header.addStretch(1)
+
+        # User bubble actions: Edit prompt
+        if is_user and node_id:
+            self.edit_btn = self.small_button("✏️", lambda: app.edit_user_message(node_id, text))
+            self.edit_btn.setToolTip(app.t("edit_prompt_tooltip"))
+            header.addWidget(self.edit_btn)
+
+        # Assistant bubble actions: Regenerate alternative response
+        if not is_user and node_id:
+            self.regen_btn = self.small_button("🔄", lambda: app.regenerate_response(node_id))
+            self.regen_btn.setToolTip(app.t("regen_tooltip"))
+            header.addWidget(self.regen_btn)
+
+        # Fork chat button for both roles
+        if node_id:
+            self.fork_btn = self.small_button("⑂", lambda: app.fork_chat_at_node(node_id))
+            self.fork_btn.setToolTip(app.t("fork_tooltip"))
+            header.addWidget(self.fork_btn)
+
         self.hud_btn = None
         if not is_user and metrics and getattr(app, "show_performance_hud", True):
             metrics_obj = InferenceMetrics.from_dict(metrics) if isinstance(metrics, dict) else metrics
@@ -1010,6 +1455,7 @@ class JugnuWindow(QMainWindow):
                               voice_id=self.voice_id)  # Offline voice output; runs on its own thread.
         self.voice_dialog = None
         self.persona_manager = get_default_manager()
+        self.current_persona_id = "default"
         self.persona_dialog = None
         self.palette_dialog = None
         self.shortcuts_dialog = None
@@ -1206,22 +1652,27 @@ class JugnuWindow(QMainWindow):
         self.input_box.bind("<Return>", self.send_message)
         self.input_box.bind("<Shift-Return>", lambda event: None)
 
-        self.mic_btn = Button(self.input_row, command=self.toggle_dictation,
-                              relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=12)
-        self.mic_btn.pack(side="right", padx=(0, 8))
-        self.mic_btn.bind("<ButtonPress-1>", self.on_mic_btn_press)
-        self.mic_btn.bind("<ButtonRelease-1>", self.on_mic_btn_release)
+        self.tasks = []  # background requests that are still running
+        self.closed = False
+        self.attachments: list[AttachedDocument] = []
+        self.attached_images: list[dict] = []
+        self.current_model = self.load_model_setting()
 
-        self.send_btn = Button(self.input_row, command=self.send_message,
-                               relief="flat", font=("Segoe UI", 10, "bold"), padx=18, pady=12)
-        self.send_btn.pack(side="right")
+        task_file = os.path.join(os.path.dirname(self.settings_file), core.TASKS_FILE) if os.path.dirname(self.settings_file) else core.TASKS_FILE
+        self.task_store = TaskStore(task_file)
+        self.scheduler = BackgroundScheduler(self.task_store, check_interval=5.0, executor_fn=self._execute_scheduled_task)
+        self.scheduler.on_task_finished = self.on_scheduled_task_finished
+        self.scheduler.start()
+        self.automation_dialog = None
+        self.tray_icon = None
+        try:
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                self.tray_icon = JugnuTrayIcon(self, self.scheduler)
+                self.tray_icon.show()
+        except Exception:
+            self.tray_icon = None
 
-    def on_frame_configure(self, _event=None):
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
-    def on_canvas_configure(self, event):
-        self.canvas.itemconfigure(self.canvas_window, width=event.width)
-        if event.width == self.canvas_width:
         root = QWidget()
         self.setCentralWidget(root)
         main = QHBoxLayout(root)
@@ -1342,8 +1793,16 @@ class JugnuWindow(QMainWindow):
         self.attach_btn.setObjectName("attachBtn")
         self.attach_btn.setCursor(Qt.PointingHandCursor)
         self.attach_btn.setFixedSize(48, 48)
+        self.attach_btn.setToolTip("Attach Document / Code File")
         self.attach_btn.clicked.connect(self.pick_attachments)
         bottom.addWidget(self.attach_btn)
+        self.img_attach_btn = QPushButton("📷")
+        self.img_attach_btn.setObjectName("imgAttachBtn")
+        self.img_attach_btn.setCursor(Qt.PointingHandCursor)
+        self.img_attach_btn.setFixedSize(48, 48)
+        self.img_attach_btn.setToolTip("Attach Image (*.png, *.jpg, *.jpeg, *.webp)")
+        self.img_attach_btn.clicked.connect(self.pick_image_attachments)
+        bottom.addWidget(self.img_attach_btn)
         self.input_box = InputBox()
         self.input_box.setFixedHeight(64)
         self.input_box.submitted.connect(self.send_message)
@@ -1371,6 +1830,16 @@ class JugnuWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+/"), self, self.open_shortcuts_help)
         QShortcut(QKeySequence("Escape"), self, self.handle_escape)
         QShortcut(QKeySequence("Ctrl+Q"), self, self.close)
+
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+            self.current_persona_id = self.chats[-1].get("persona_id", "default")
+        else:
+            self.make_draft()
+        self.apply_language()
+        self.apply_theme()
+        self.refresh_history_list()
+        self.display_chat()
 
     def toggle_performance_hud(self):
         self.show_performance_hud = not self.show_performance_hud
@@ -1556,7 +2025,7 @@ class JugnuWindow(QMainWindow):
         return button
 
     def eventFilter(self, watched, event):
-        if watched is self.scroll.viewport() and event.type() == QEvent.Resize:
+        if hasattr(self, "resize_timer") and self.resize_timer and watched is self.scroll.viewport() and event.type() == QEvent.Resize:
             self.resize_timer.start()  # re-fit bubbles once resizing settles
         return super().eventFilter(watched, event)
 
@@ -1637,6 +2106,9 @@ class JugnuWindow(QMainWindow):
         self.refresh_history_list()
         self.display_chat()
         QApplication.instance().setStyleSheet(load_stylesheet(self.dark_mode))
+        app = QApplication.instance()
+        if app:
+            app.setStyleSheet(load_stylesheet(self.dark_mode))
         self.theme_btn.setText(self.theme_button_text())
         self.display_chat()  # reply bubbles carry theme colours in their rich text
 
@@ -1946,11 +2418,17 @@ class JugnuWindow(QMainWindow):
             return
         self.persona_combo.blockSignals(True)
         self.persona_combo.clear()
-        personas = self.persona_manager.all()
-        current_id = self.current_persona().id
+        if hasattr(self.persona_manager, "list_personas"):
+            personas = self.persona_manager.list_personas()
+        elif hasattr(self.persona_manager, "all"):
+            personas = self.persona_manager.all()
+        else:
+            personas = []
+        current_id = self.current_persona().id if hasattr(self, "current_persona") else "default"
         active_index = 0
         for idx, p in enumerate(personas):
-            self.persona_combo.addItem(p.display_label, p.id)
+            label = p.display_label if callable(p.display_label) else p.display_label
+            self.persona_combo.addItem(label, p.id)
             if p.id == current_id:
                 active_index = idx
         self.persona_combo.setCurrentIndex(active_index)
@@ -2050,6 +2528,8 @@ class JugnuWindow(QMainWindow):
         self.root.bind("<Control-Shift-P>", lambda _e: self.open_persona_studio())
         self.root.bind("<Control-l>", lambda _e: self.open_vault_dialog())
         self.root.bind("<Control-L>", lambda _e: self.open_vault_dialog())
+        self.root.bind("<Control-Shift-a>", lambda _e: self.open_arena_dialog())
+        self.root.bind("<Control-Shift-A>", lambda _e: self.open_arena_dialog())
 
     def mic_button_text(self):
         if self.stt.is_listening:
@@ -2251,11 +2731,6 @@ class JugnuWindow(QMainWindow):
             else:
                 self.history_label.setText(self.t("search_no_matches"))
 
-    def make_draft(self):
-        self.draft_chat = {"id": str(uuid.uuid4()), "title": "New Chat", "messages": [],
-                           "persona_id": self.current_persona_id}
-        self.current_id = self.draft_chat["id"]
-        self.update_persona_ui()
         for chat in chats_to_show:  # newest first or ranked by search
             item = QListWidgetItem(core.list_title(chat.get("title", core.NEW_CHAT_TITLE)))
             item.setData(Qt.UserRole, chat["id"])
@@ -2264,6 +2739,18 @@ class JugnuWindow(QMainWindow):
             if chat["id"] == self.current_id:
                 item.setSelected(True)
                 self.history_list.setCurrentItem(item)
+
+    def make_draft(self):
+        persona_id = getattr(self, "current_persona_id", None)
+        if not persona_id and hasattr(self, "current_persona"):
+            p = self.current_persona()
+            persona_id = getattr(p, "id", "default")
+        persona_id = persona_id or "default"
+        self.draft_chat = {"id": str(uuid.uuid4()), "title": "New Chat", "messages": [],
+                           "persona_id": persona_id}
+        self.current_id = self.draft_chat["id"]
+        if hasattr(self, "update_persona_ui"):
+            self.update_persona_ui()
 
     def new_chat(self):
         # A blank chat is temporary. It must not create a history entry until a message is sent.
@@ -2277,11 +2764,12 @@ class JugnuWindow(QMainWindow):
 
     def select_chat(self, item):
         chat_id = item.data(Qt.UserRole)
-        if self.find_chat(chat_id) is not None and chat_id != self.current_id:
+        chat = self.find_chat(chat_id)
+        if chat is not None and chat_id != self.current_id:
             self.tts.stop()
             self.current_id = chat_id
             self.draft_chat = None
-            self.current_persona_id = self.chats[index].get("persona_id", "default")
+            self.current_persona_id = chat.get("persona_id", "default")
             self.update_persona_ui()
             self.display_chat()
 
@@ -2313,6 +2801,8 @@ class JugnuWindow(QMainWindow):
                          command=self.open_persona_studio)
         menu.add_command(label="🔒  " + self.t("vault_btn"),
                          command=self.open_vault_dialog)
+        menu.add_command(label="⚔️  " + self.t("arena_btn"),
+                         command=self.open_arena_dialog)
         menu.add_separator()
         menu.add_command(label=self.t("chat_menu_rename"),
                          command=lambda cid=chat["id"]: self.rename_chat(cid))
@@ -3438,6 +3928,237 @@ class JugnuWindow(QMainWindow):
         win.do_vacuum = do_vacuum
         return win
 
+    def open_arena_dialog(self):
+        """Open the Multi-Model Side-by-Side Arena Comparison modal."""
+        if getattr(self, "arena_win", None) and self.arena_win.winfo_exists():
+            self.arena_win.lift()
+            self.arena_win.focus_force()
+            return self.arena_win
+
+        c = self.colors
+        win = tk.Toplevel(self.root)
+        self.arena_win = win
+        win.title("⚔️ " + self.t("arena_title"))
+        win.geometry("960x680")
+        win.minsize(820, 540)
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=c["panel"])
+
+        # Models list
+        models = list_local_models()
+        model_a_var = tk.StringVar(value=models[0] if models else "")
+        model_b_var = tk.StringVar(value=models[1] if len(models) > 1 else (models[0] if models else ""))
+
+        # Top Header Frame
+        hdr = tk.Frame(win, bg=c["panel"])
+        hdr.pack(fill="x", padx=18, pady=(12, 6))
+        tk.Label(hdr, text="⚔️  " + self.t("arena_title"),
+                 font=("Segoe UI", 13, "bold"), bg=c["panel"], fg=c["text"]).pack(anchor="w")
+        tk.Label(hdr, text=self.t("arena_subtitle"),
+                 font=("Segoe UI", 9), bg=c["panel"], fg=c["muted"]).pack(anchor="w")
+
+        # Selectors Bar
+        sel_row = tk.Frame(win, bg=c["sidebar"], padx=10, pady=6)
+        sel_row.pack(fill="x", padx=18, pady=(0, 8))
+
+        tk.Label(sel_row, text=self.t("arena_model_a") + ":", bg=c["sidebar"], fg=c["text"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 4))
+        om_a = tk.OptionMenu(sel_row, model_a_var, *models)
+        om_a.configure(bg=c["entry"], fg=c["text"], relief="flat", highlightthickness=0)
+        om_a.pack(side="left", padx=(0, 16))
+
+        tk.Label(sel_row, text="⚡ VS ⚡", bg=c["sidebar"], fg=c["accent2"], font=("Segoe UI", 10, "bold")).pack(side="left", padx=12)
+
+        tk.Label(sel_row, text=self.t("arena_model_b") + ":", bg=c["sidebar"], fg=c["text"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 4))
+        om_b = tk.OptionMenu(sel_row, model_b_var, *models)
+        om_b.configure(bg=c["entry"], fg=c["text"], relief="flat", highlightthickness=0)
+        om_b.pack(side="left")
+
+        # Split Panes Container
+        panes_box = tk.Frame(win, bg=c["panel"])
+        panes_box.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+        panes_box.columnconfigure(0, weight=1, uniform="arena_col")
+        panes_box.columnconfigure(1, weight=1, uniform="arena_col")
+        panes_box.rowconfigure(0, weight=1)
+
+        def make_pane(col: int, model_var: tk.StringVar, pane_letter: str):
+            frame = tk.LabelFrame(panes_box, text=f" {self.t('arena_model_a' if pane_letter == 'A' else 'arena_model_b')} ",
+                                  font=("Segoe UI", 9, "bold"), bg=c["panel"], fg=c["text"], padx=8, pady=6)
+            frame.grid(row=0, column=col, sticky="nsew", padx=4)
+
+            top_bar = tk.Frame(frame, bg=c["panel"])
+            top_bar.pack(fill="x", pady=(0, 4))
+            lbl_name = tk.Label(top_bar, textvariable=model_var, font=("Segoe UI", 9, "bold"), bg=c["panel"], fg=c["accent"])
+            lbl_name.pack(side="left")
+            lbl_status = tk.Label(top_bar, text=self.t("arena_status_idle"), font=("Segoe UI", 8), bg=c["panel"], fg=c["muted"])
+            lbl_status.pack(side="right")
+
+            txt = tk.Text(frame, wrap="word", font=("Segoe UI", 10), bg=c["entry"], fg=c["text"],
+                          insertbackground=c["text"], relief="flat", highlightthickness=1,
+                          highlightbackground=c["border"], height=12)
+            txt.pack(fill="both", expand=True, pady=(0, 6))
+
+            hud = tk.Frame(frame, bg=c["sidebar"], padx=6, pady=4)
+            hud.pack(fill="x", pady=(0, 6))
+            lbl_ttft = tk.Label(hud, text="TTFT: —", font=("Segoe UI", 8), bg=c["sidebar"], fg=c["text"])
+            lbl_ttft.pack(side="left", padx=4)
+            lbl_tps = tk.Label(hud, text="Speed: —", font=("Segoe UI", 8), bg=c["sidebar"], fg=c["text"])
+            lbl_tps.pack(side="left", padx=4)
+            lbl_lat = tk.Label(hud, text="Latency: —", font=("Segoe UI", 8), bg=c["sidebar"], fg=c["text"])
+            lbl_lat.pack(side="left", padx=4)
+            lbl_tok = tk.Label(hud, text="Tokens: —", font=("Segoe UI", 8), bg=c["sidebar"], fg=c["text"])
+            lbl_tok.pack(side="left", padx=4)
+
+            btn_win = Button(frame, text=self.t("arena_winner_btn"), state="disabled",
+                             bg=c["accent"], fg="white", activebackground=c["accent2"], relief="flat", pady=4, cursor="hand2")
+            btn_win.pack(fill="x")
+
+            return {
+                "txt": txt, "status": lbl_status, "ttft": lbl_ttft,
+                "tps": lbl_tps, "lat": lbl_lat, "tok": lbl_tok, "btn_win": btn_win
+            }
+
+        pane_a = make_pane(0, model_a_var, "A")
+        pane_b = make_pane(1, model_b_var, "B")
+
+        # Bottom Controls
+        bottom_frame = tk.Frame(win, bg=c["panel"])
+        bottom_frame.pack(fill="x", padx=18, pady=(0, 10))
+
+        tk.Label(bottom_frame, text=self.t("arena_prompt_placeholder"),
+                 bg=c["panel"], fg=c["muted"], font=("Segoe UI", 8)).pack(anchor="w")
+
+        prompt_box = tk.Text(bottom_frame, height=2, wrap="word", font=("Segoe UI", 10),
+                             bg=c["entry"], fg=c["text"], insertbackground=c["text"], relief="flat",
+                             highlightthickness=1, highlightbackground=c["border"])
+        prompt_box.pack(fill="x", pady=(2, 6))
+        prompt_box.focus_set()
+
+        ctrl_row = tk.Frame(bottom_frame, bg=c["panel"])
+        ctrl_row.pack(fill="x")
+
+        def update_pane_ui(pane_data: dict, metric: ArenaMetric):
+            if not win.winfo_exists():
+                return
+            if metric.error:
+                pane_data["status"].configure(text=self.t("arena_status_error", error=metric.error[:24]), fg=c["accent2"])
+            elif metric.status == "generating":
+                pane_data["status"].configure(text=self.t("arena_status_streaming"), fg=c["accent"])
+            elif metric.status == "completed":
+                pane_data["status"].configure(text=self.t("arena_status_completed"), fg="#10B981")
+
+            pane_data["ttft"].configure(text=self.t("arena_ttft_label", val=metric.ttft) if metric.ttft > 0 else "TTFT: —")
+            pane_data["tps"].configure(text=self.t("arena_tps_label", val=metric.tps) if metric.tps > 0 else "Speed: —")
+            pane_data["lat"].configure(text=self.t("arena_latency_label", val=metric.total_latency) if metric.total_latency > 0 else "Latency: —")
+            pane_data["tok"].configure(text=self.t("arena_tokens_label", val=metric.token_count) if metric.token_count > 0 else "Tokens: —")
+
+        def on_chunk_a(delta: str, metric: ArenaMetric):
+            def step():
+                pane_a["txt"].insert("end", delta)
+                pane_a["txt"].see("end")
+                update_pane_ui(pane_a, metric)
+            self.root.after(0, step)
+
+        def on_chunk_b(delta: str, metric: ArenaMetric):
+            def step():
+                pane_b["txt"].insert("end", delta)
+                pane_b["txt"].see("end")
+                update_pane_ui(pane_b, metric)
+            self.root.after(0, step)
+
+        def on_complete():
+            def step():
+                btn_run.configure(state="normal")
+                btn_stop.configure(state="disabled")
+                update_pane_ui(pane_a, self.arena_session.metrics_a)
+                update_pane_ui(pane_b, self.arena_session.metrics_b)
+                if not self.arena_session.metrics_a.error and self.arena_session.text_a:
+                    pane_a["btn_win"].configure(state="normal")
+                if not self.arena_session.metrics_b.error and self.arena_session.text_b:
+                    pane_b["btn_win"].configure(state="normal")
+            self.root.after(0, step)
+
+        def do_run(_event=None):
+            prompt = prompt_box.get("1.0", "end").strip()
+            if not prompt:
+                return
+            pane_a["txt"].delete("1.0", "end")
+            pane_b["txt"].delete("1.0", "end")
+            pane_a["btn_win"].configure(state="disabled")
+            pane_b["btn_win"].configure(state="disabled")
+            btn_run.configure(state="disabled")
+            btn_stop.configure(state="normal")
+
+            self.arena_session = ArenaSession(model_a_var.get(), model_b_var.get())
+            persona = self.persona_manager.get_persona(self.current_persona_id)
+            sys_prompt = build_system_prompt(self.language, local_datetime_text(),
+                                             persona_prompt=persona.system_prompt)
+            self.arena_session.dispatch(prompt, sys_prompt, on_chunk_a, on_chunk_b, on_complete)
+
+        def do_stop():
+            if self.arena_session:
+                self.arena_session.cancel()
+            btn_run.configure(state="normal")
+            btn_stop.configure(state="disabled")
+
+        def choose_winner(choice: str):
+            if not self.arena_session:
+                return
+            result = self.arena_session.select_winner(choice)
+            prompt = self.arena_session.prompt
+
+            chat = self.current_chat()
+            if not chat:
+                self.make_draft()
+                chat = self.current_chat()
+
+            user_msg = {"role": "user", "content": prompt, "time": message_time_text()}
+            asst_msg = {
+                "role": "assistant",
+                "content": result["content"],
+                "time": message_time_text(),
+            }
+            chat["messages"].extend([user_msg, asst_msg])
+
+            if chat.get("title") in ("New Chat", "", None):
+                chat["title"] = prompt[:30].strip() or "Arena Chat"
+
+            self.save_history()
+            self.refresh_history_list()
+            self.display_chat()
+            win.destroy()
+            messagebox.showinfo(self.t("arena_title"),
+                                self.t("arena_winner_toast", model=result["arena"]["model"]),
+                                parent=self.root)
+
+        pane_a["btn_win"].configure(command=lambda: choose_winner("A"))
+        pane_b["btn_win"].configure(command=lambda: choose_winner("B"))
+
+        btn_run = Button(ctrl_row, text=self.t("arena_run_btn"), command=do_run,
+                         bg=c["accent"], fg="white", activebackground=c["accent2"],
+                         relief="flat", padx=12, pady=5, cursor="hand2")
+        btn_run.pack(side="left", padx=(0, 6))
+
+        btn_stop = Button(ctrl_row, text=self.t("arena_stop_btn"), command=do_stop, state="disabled",
+                          bg=c["accent2"], fg="white", activebackground=c["danger"],
+                          relief="flat", padx=10, pady=5, cursor="hand2")
+        btn_stop.pack(side="left", padx=(0, 6))
+
+        Button(ctrl_row, text=self.t("persona_close_btn"), command=win.destroy,
+               bg=c["border"], fg=c["text"], relief="flat", padx=12, pady=5, cursor="hand2").pack(side="right")
+
+        win.prompt_box = prompt_box
+        win.btn_run = btn_run
+        win.btn_stop = btn_stop
+        win.pane_a = pane_a
+        win.pane_b = pane_b
+        win.do_run = do_run
+        win.do_stop = do_stop
+        win.choose_winner = choose_winner
+        win.model_a_var = model_a_var
+        win.model_b_var = model_b_var
+        return win
+
     def clear_chat(self):
         chat = self.current_chat()
         if not chat or not chat.get("messages"):
@@ -3474,13 +4195,37 @@ class JugnuWindow(QMainWindow):
                 self.persona_combo.blockSignals(True)
                 self.persona_combo.setCurrentIndex(idx)
                 self.persona_combo.blockSignals(False)
-        messages = chat.get("messages", []) if chat else []
-        if not messages:
+        tree = self.get_chat_tree(chat)
+        nodes = tree.get_active_path()
+        if not nodes:
             self.show_welcome()
-        for msg in messages:
-            self.add_bubble(msg.get("role"), msg.get("content", ""),
-                            timestamp=msg.get("time"), metrics=msg.get("metrics"))
+        for node in nodes:
+            siblings_info = tree.get_siblings(node.id)
+            metrics = getattr(node, "metrics", None)
+            self.add_bubble(node.role, node.content, timestamp=node.timestamp,
+                            metrics=metrics, node_id=node.id, siblings_info=siblings_info)
         self.scroll_to_bottom()
+
+    def get_chat_tree(self, chat):
+        if not chat:
+            return ConversationTree()
+        messages = chat.get("messages", [])
+        if "tree" not in chat or not isinstance(chat["tree"], dict):
+            tree = ConversationTree.from_linear_messages(messages)
+            chat["tree"] = tree.to_dict()
+            return tree
+
+        tree = ConversationTree.from_dict(chat["tree"])
+        active_msgs = tree.get_active_messages()
+        # If messages array was directly mutated (e.g. in test fixtures or scripts), resync tree
+        if len(messages) != len(active_msgs) or any(
+            m.get("content") != am.get("content") or m.get("role") != am.get("role")
+            for m, am in zip(messages, active_msgs)
+        ):
+            tree = ConversationTree.from_linear_messages(messages)
+            chat["tree"] = tree.to_dict()
+
+        return tree
 
     def show_welcome(self):
         # Welcome splash shown on launch and for each empty New Chat.
@@ -3501,10 +4246,10 @@ class JugnuWindow(QMainWindow):
             layout.addWidget(widget, 0, Qt.AlignHCenter)
         self.messages_layout.insertWidget(self.messages_layout.count() - 1, welcome)
 
-    def add_bubble(self, role, text, timestamp=None, metrics=None):
+    def add_bubble(self, role, text, timestamp=None, metrics=None, node_id=None, siblings_info=(0, 1, [])):
         if not self.bubbles and self.messages_layout.count() > 1:
             self.clear_messages()  # the first message replaces the welcome splash
-        bubble = Bubble(self, role, text, timestamp, metrics=metrics)
+        bubble = Bubble(self, role, text, timestamp, metrics=metrics, node_id=node_id, siblings_info=siblings_info)
         bubble.fit(max_bubble_width(self.scroll.viewport().width()))
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -3566,6 +4311,43 @@ class JugnuWindow(QMainWindow):
                 QMessageBox.warning(self, self.t("attach_error_title"), str(err))
         self.render_attachment_chips()
 
+    def pick_image_attachments(self):
+        try:
+            from multimodal import validate_image_path, process_and_encode_image
+        except ImportError:
+            return
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Attach Images",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp);;All Files (*)",
+        )
+        if not file_paths:
+            return
+        for path in file_paths:
+            if not validate_image_path(path):
+                continue
+            try:
+                b64, (w, h) = process_and_encode_image(path)
+                name = os.path.basename(path)
+                if not hasattr(self, "attached_images"):
+                    self.attached_images = []
+                self.attached_images.append({
+                    "name": name,
+                    "path": path,
+                    "base64": b64,
+                    "width": w,
+                    "height": h,
+                })
+            except Exception as e:
+                QMessageBox.warning(self, "Image Error", f"Could not process image: {e}")
+        self.render_attachment_chips()
+
+    def remove_image_attachment(self, index):
+        if hasattr(self, "attached_images") and 0 <= index < len(self.attached_images):
+            del self.attached_images[index]
+        self.render_attachment_chips()
+
     def remove_attachment(self, index):
         if 0 <= index < len(self.attachments):
             del self.attachments[index]
@@ -3578,30 +4360,54 @@ class JugnuWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
 
-        if not self.attachments:
+        has_docs = bool(getattr(self, "attachments", None))
+        has_imgs = bool(getattr(self, "attached_images", None))
+
+        if not has_docs and not has_imgs:
             self.attachments_container.setVisible(False)
             return
 
         self.attachments_container.setVisible(True)
-        for idx, doc in enumerate(self.attachments):
-            chip = QFrame()
-            chip.setObjectName("attachmentChip")
-            chip_layout = QHBoxLayout(chip)
-            chip_layout.setContentsMargins(8, 4, 8, 4)
-            chip_layout.setSpacing(6)
+        if has_docs:
+            for idx, doc in enumerate(self.attachments):
+                chip = QFrame()
+                chip.setObjectName("attachmentChip")
+                chip_layout = QHBoxLayout(chip)
+                chip_layout.setContentsMargins(8, 4, 8, 4)
+                chip_layout.setSpacing(6)
 
-            trunc_tag = " (truncated)" if doc.is_truncated else ""
-            label = QLabel(f"📄 {doc.filename} ({doc.formatted_size}){trunc_tag}")
-            chip_layout.addWidget(label)
+                trunc_tag = " (truncated)" if doc.is_truncated else ""
+                label = QLabel(f"📄 {doc.filename} ({doc.formatted_size}){trunc_tag}")
+                chip_layout.addWidget(label)
 
-            del_btn = QPushButton("✕")
-            del_btn.setFixedSize(18, 18)
-            del_btn.setCursor(Qt.PointingHandCursor)
-            del_btn.setToolTip("Remove attachment")
-            del_btn.clicked.connect(lambda checked=False, i=idx: self.remove_attachment(i))
-            chip_layout.addWidget(del_btn)
+                del_btn = QPushButton("✕")
+                del_btn.setFixedSize(18, 18)
+                del_btn.setCursor(Qt.PointingHandCursor)
+                del_btn.setToolTip("Remove attachment")
+                del_btn.clicked.connect(lambda checked=False, i=idx: self.remove_attachment(i))
+                chip_layout.addWidget(del_btn)
 
-            self.attachments_layout.addWidget(chip)
+                self.attachments_layout.addWidget(chip)
+
+        if has_imgs:
+            for idx, img in enumerate(self.attached_images):
+                chip = QFrame()
+                chip.setObjectName("attachmentChip")
+                chip_layout = QHBoxLayout(chip)
+                chip_layout.setContentsMargins(8, 4, 8, 4)
+                chip_layout.setSpacing(6)
+
+                label = QLabel(f"📷 {img['name']} ({img.get('width', 0)}x{img.get('height', 0)})")
+                chip_layout.addWidget(label)
+
+                del_btn = QPushButton("✕")
+                del_btn.setFixedSize(18, 18)
+                del_btn.setCursor(Qt.PointingHandCursor)
+                del_btn.setToolTip("Remove image")
+                del_btn.clicked.connect(lambda checked=False, i=idx: self.remove_image_attachment(i))
+                chip_layout.addWidget(del_btn)
+
+                self.attachments_layout.addWidget(chip)
 
         self.attachments_layout.addStretch(1)
 
@@ -3609,8 +4415,9 @@ class JugnuWindow(QMainWindow):
         if self.busy:
             return
         user_text = self.input_box.toPlainText().strip()
-        has_attachments = bool(self.attachments)
-        if not user_text and not has_attachments:
+        has_attachments = bool(getattr(self, "attachments", None))
+        has_images = bool(getattr(self, "attached_images", None))
+        if not user_text and not has_attachments and not has_images:
             return
         self.tts.stop()  # A new message interrupts any reply still being read aloud.
         chat = self.current_chat()
@@ -3625,9 +4432,12 @@ class JugnuWindow(QMainWindow):
                 chat["title"] = user_text[:core.MAX_LIST_TITLE]
             elif user_text:
                 chat["title"] = generate_heuristic_title(user_text)
+            elif has_attachments:
+                chat["title"] = f"Attachment: {self.attachments[0].filename}"[:core.MAX_LIST_TITLE]
+            elif has_images:
+                chat["title"] = f"Image: {self.attached_images[0]['name']}"[:core.MAX_LIST_TITLE]
             else:
-                default_title = f"Attachment: {self.attachments[0].filename}" if self.attachments else "Chat"
-                chat["title"] = default_title[:core.MAX_LIST_TITLE]
+                chat["title"] = "Chat"[:core.MAX_LIST_TITLE]
         time_now = core.message_time_text()
 
         prompt_with_attachments = (
@@ -3636,11 +4446,21 @@ class JugnuWindow(QMainWindow):
             else user_text
         )
         self.attachments = []
+        user_msg = {"role": "user", "content": prompt_with_attachments, "time": time_now}
+        if has_images:
+            user_msg["images"] = [img["base64"] for img in self.attached_images]
+            self.attached_images = []
         self.render_attachment_chips()
 
-        chat["messages"].append({"role": "user", "content": prompt_with_attachments, "time": time_now})
+        tree = self.get_chat_tree(chat)
+        active_path = tree.get_active_path()
+        parent_id = active_path[-1].id if active_path else None
+        user_node = tree.add_node("user", prompt_with_attachments, parent_id=parent_id, timestamp=time_now)
+        chat["tree"] = tree.to_dict()
+        chat["messages"] = tree.get_active_messages()
         self.input_box.clear()
-        self.add_bubble("user", prompt_with_attachments, timestamp=time_now)
+        siblings_info = tree.get_siblings(user_node.id)
+        self.add_bubble("user", prompt_with_attachments, timestamp=time_now, node_id=user_node.id, siblings_info=siblings_info)
         self.scroll_to_bottom()
         self.refresh_history_list()
         self.save_history()
@@ -3652,7 +4472,7 @@ class JugnuWindow(QMainWindow):
         if not has_attachments:
             answer = core.local_answer(user_text, self.language)
             if answer is not None:
-                self.finish_answer(chat["id"], answer, False)
+                self.finish_answer(chat["id"], answer, False, None, user_node.id)
                 return
         self.ask_ollama(chat["id"])
 
@@ -3824,33 +4644,6 @@ class JugnuWindow(QMainWindow):
                 self.refresh_history_list()
             return
 
-    def send_message(self, _event=None):
-        if self.busy:
-            return "break"
-        user_text = self.input_box.get("1.0", "end").strip()
-        if not user_text:
-            return "break"
-        if self.stt.is_listening:
-            self.stt.cancel_listening()
-        self.tts.stop()  # A new message interrupts any reply still being read aloud.
-        chat = self.current_chat()
-        if not chat:
-            self.make_draft()
-            chat = self.current_chat()
-        if self.draft_chat and chat.get("id") == self.draft_chat.get("id"):
-            self.chats.append(self.draft_chat)
-            self.draft_chat = None
-        if chat.get("title") == "New Chat":
-            chat["title"] = user_text[:34]
-        time_now = message_time_text()
-        chat["messages"].append({"role": "user", "content": user_text, "time": time_now})
-        self.input_box.delete("1.0", "end")
-        self.add_bubble("user", user_text, timestamp=time_now)
-        self.refresh_history_list()
-        self.save_history()
-        self.busy = True
-        self.send_btn.configure(state="disabled")
-        self.set_status("status_thinking")
         # Case 2: Generated tokens present (completed normally, stopped, or partial before error)
         final_text = accumulated_text.strip()
         if final_text and chat:
@@ -4014,27 +4807,149 @@ class JugnuWindow(QMainWindow):
     def on_answer(self, result):
         self.finish_answer(*result)
 
-    def finish_answer(self, chat_id, answer, is_error=False, metrics=None):
+    def finish_answer(self, chat_id, answer, is_error=False, metrics=None, parent_node_id=None):
         chat = self.find_chat(chat_id)  # may be gone if it was deleted while the request ran
         time_now = core.message_time_text()
         if chat and isinstance(answer, str) and answer.strip():
-            message = {"role": "assistant", "content": answer, "time": time_now}
-            if is_error:
-                message["is_error"] = True
-            if metrics:
-                message["metrics"] = metrics.to_dict() if hasattr(metrics, "to_dict") else metrics
-            chat["messages"].append(message)
+            tree = self.get_chat_tree(chat)
+            if not parent_node_id:
+                active_path = tree.get_active_path()
+                parent_id = active_path[-1].id if active_path else None
+            else:
+                parent_id = parent_node_id
+            new_node = tree.add_node("assistant", answer, parent_id=parent_id, timestamp=time_now,
+                                     is_error=is_error, metrics=metrics.to_dict() if hasattr(metrics, "to_dict") else metrics)
+            chat["tree"] = tree.to_dict()
+            chat["messages"] = tree.get_active_messages()
             self.save_history()
             # Only display if the user is still viewing the chat that received the answer.
             if chat_id == self.current_id:
-                self.add_bubble("assistant", answer, timestamp=time_now, metrics=metrics)
-                self.scroll_to_bottom()
+                siblings_info = tree.get_siblings(new_node.id)
+                if siblings_info[1] > 1:
+                    self.display_chat()
+                else:
+                    self.add_bubble("assistant", answer, timestamp=time_now, metrics=metrics,
+                                    node_id=new_node.id, siblings_info=siblings_info)
+                    self.scroll_to_bottom()
                 if self.voice_enabled:
                     self.tts.speak(plain_text(answer))
         self.busy = False
         self.send_btn.setEnabled(True)
         self.set_status("status_ready")
         self.refresh_history_list()
+
+    def switch_message_branch(self, chat_id, node_id, new_index):
+        chat = self.find_chat(chat_id)
+        if not chat:
+            return
+        tree = self.get_chat_tree(chat)
+        if tree.switch_branch(node_id, new_index):
+            chat["tree"] = tree.to_dict()
+            chat["messages"] = tree.get_active_messages()
+            self.save_history()
+            if chat_id == self.current_id:
+                self.display_chat()
+
+    def regenerate_response(self, node_id):
+        if self.busy:
+            return
+        chat = self.current_chat()
+        if not chat:
+            return
+        tree = self.get_chat_tree(chat)
+        target_node = tree.get_node(node_id)
+        if not target_node or not target_node.parent_id:
+            return
+        parent_id = target_node.parent_id
+        sub_tree = tree.fork_tree(parent_id)
+        sub_messages = sub_tree.get_active_messages()
+        if not sub_messages:
+            return
+
+        self.busy = True
+        self.send_btn.setEnabled(False)
+        self.set_status("status_thinking")
+
+        def work():
+            fake_chat = {"messages": sub_messages}
+            res = core.ask_ollama(fake_chat, self.language)
+            return (chat["id"], res[0], res[1], getattr(res, "metrics", None), parent_id)
+
+        def on_regen_done(res):
+            self.finish_answer(*res)
+
+        self.start_task(work, on_regen_done)
+
+    def edit_user_message(self, node_id, original_text):
+        if self.busy:
+            return
+        chat = self.current_chat()
+        if not chat:
+            return
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle(self.t("edit_dialog_title"))
+        dialog.setLabelText(self.t("edit_dialog_prompt"))
+        dialog.setTextValue(original_text)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        new_text = dialog.textValue().strip()
+        if not new_text or new_text == original_text:
+            return
+
+        tree = self.get_chat_tree(chat)
+        target_node = tree.get_node(node_id)
+        parent_id = target_node.parent_id if target_node else None
+
+        time_now = core.message_time_text()
+        user_node = tree.add_node("user", new_text, parent_id=parent_id, timestamp=time_now)
+        chat["tree"] = tree.to_dict()
+        chat["messages"] = tree.get_active_messages()
+        self.save_history()
+        self.display_chat()
+
+        local_ans = core.local_answer(new_text, self.language)
+        if local_ans is not None:
+            self.finish_answer(chat["id"], local_ans, False, None, user_node.id)
+            return
+
+        self.busy = True
+        self.send_btn.setEnabled(False)
+        self.set_status("status_thinking")
+        sub_tree = tree.fork_tree(user_node.id)
+        sub_messages = sub_tree.get_active_messages()
+
+        def work():
+            fake_chat = {"messages": sub_messages}
+            res = core.ask_ollama(fake_chat, self.language)
+            return (chat["id"], res[0], res[1], getattr(res, "metrics", None), user_node.id)
+
+        def on_edit_done(res):
+            self.finish_answer(*res)
+
+        self.start_task(work, on_edit_done)
+
+    def fork_chat_at_node(self, node_id):
+        chat = self.current_chat()
+        if not chat:
+            return
+        tree = self.get_chat_tree(chat)
+        forked_tree = tree.fork_tree(node_id)
+        forked_messages = forked_tree.get_active_messages()
+        if not forked_messages:
+            return
+        base_title = chat.get("title", "Chat")
+        new_title = f"[Fork] {base_title}"[:core.MAX_LIST_TITLE]
+        new_chat = {
+            "id": str(uuid.uuid4()),
+            "title": new_title,
+            "messages": forked_messages,
+            "tree": forked_tree.to_dict(),
+        }
+        self.chats.append(new_chat)
+        self.current_id = new_chat["id"]
+        self.save_history()
+        self.refresh_history_list()
+        self.display_chat()
 
     def start_ai_titling(self, chat_id, first_user_prompt):
         def work():
@@ -4050,7 +4965,8 @@ class JugnuWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.closed = True
-        self.speech_timer.stop()
+        if hasattr(self, "speech_timer") and self.speech_timer:
+            self.speech_timer.stop()
         self.tts.shutdown()
         if hasattr(self, "scheduler") and self.scheduler:
             self.scheduler.stop(timeout=1.0)
