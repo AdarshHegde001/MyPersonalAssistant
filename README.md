@@ -66,6 +66,8 @@ JUGNU has two front ends, a desktop window and a terminal version, that share on
 | `exporter.py` | Multi-format conversation exporter (PDF, Markdown with frontmatter, HTML with syntax highlighting, JSON) |
 | `personas.py` | Multi-persona system prompt studio, specialized presets, custom persona manager, and prompt injector |
 | `vault.py` | Local encrypted chat vault, authenticated encryption envelope, session auto-lock, and automated backup scheduler |
+| `history_lock.py` | Stops two windows from using the same chat history |
+| `tests/` | Automated tests (`test_core.py` covers core, `test_stt.py` covers voice dictation, `test_exporter.py` covers export, `test_personas.py` covers personas, `test_vault.py` covers encrypted vault) |
 | `arena.py` | Multi-model arena comparison mode with dual asynchronous streaming workers and live inference metrics |
 | `history_lock.py` | Stops two windows from using the same chat history |
 | `tests/` | Automated tests (`test_core.py` covers core, `test_stt.py` covers voice dictation, `test_exporter.py` covers export, `test_personas.py` covers personas, `test_vault.py` covers encrypted vault, `test_arena.py` covers arena comparison) |

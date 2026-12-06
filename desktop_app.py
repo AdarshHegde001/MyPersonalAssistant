@@ -143,6 +143,7 @@ from exporter import (
     ConversationExporter, extract_chat_metadata, sanitize_filename
 )
 from personas import Persona, PersonaManager, BUILTIN_PERSONAS
+from vault import VaultManager
 
 APP_TITLE = "JUGNU | Just an Unusually Genius Neural Utility"
 HISTORY_FILE = "jugnu_history.json"
@@ -702,6 +703,42 @@ class JugnuApp:
         self.reflow_bubbles()
 
 
+        self.build_ui()
+        self.bind_hotkeys()
+        self.root.bind_all("<Key>", lambda _e: getattr(self, "vault", None) and self.vault.record_activity(), add="+")
+        self.root.bind_all("<ButtonPress>", lambda _e: getattr(self, "vault", None) and self.vault.record_activity(), add="+")
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+            self.current_persona_id = self.chats[-1].get("persona_id", "default")
+
+        self.build_ui()
+        self.bind_hotkeys()
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+            self.current_persona_id = self.chats[-1].get("persona_id", "default")
+        else:
+            self.make_draft()
+        self.apply_language()
+        self.apply_theme()
+        self.update_persona_ui()
+        self.update_vault_ui()
+        self.root.after(250, self.warm_up)
+        self.poll_speech()
+        self.poll_stt()
+        self.poll_vault()
+        if self.vault.is_vault_enabled() and self.vault.is_locked:
+            self.root.after(350, self.open_unlock_vault_dialog)
+
+    def load_history(self):
+        """Load valid, non-empty conversations from the history file or vault."""
+        try:
+            if getattr(self, "vault", None) and self.vault.is_vault_enabled():
+                if self.vault.is_locked or not self.vault.current_passphrase:
+                    return []
+                data = self.vault.load_chats()
+            else:
+                with open(HISTORY_FILE, "r", encoding="utf-8") as history_file:
+                    data = json.load(history_file)
         self.root.after(250, self.warm_up)
         self.poll_speech()
         self.poll_stt()
@@ -806,6 +843,17 @@ class InputBox(QPlainTextEdit):
     """The message box. Enter sends; Shift+Enter starts a new line."""
     submitted = Signal()
 
+        if getattr(self, "vault", None) and self.vault.is_vault_enabled():
+            if not self.vault.is_locked and self.vault.current_passphrase:
+                try:
+                    self.vault.save_chats(saved_chats)
+                except Exception as error:
+                    self.set_status("status_save_error", error=error)
+            return
+
+        history_path = os.path.abspath(HISTORY_FILE)
+        history_dir = os.path.dirname(history_path)
+        temp_path = None
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
             self.submitted.emit()
@@ -1420,6 +1468,193 @@ class JugnuWindow(QMainWindow):
         self.tasks = []  # background requests that are still running
         self.closed = False
         self.attachments: list[AttachedDocument] = []
+        self.current_model = self.load_model_setting()
+
+        task_file = os.path.join(os.path.dirname(self.settings_file), core.TASKS_FILE) if os.path.dirname(self.settings_file) else core.TASKS_FILE
+        self.task_store = TaskStore(task_file)
+        self.scheduler = BackgroundScheduler(self.task_store, check_interval=5.0, executor_fn=self._execute_scheduled_task)
+        self.scheduler.on_task_finished = self.on_scheduled_task_finished
+        self.scheduler.start()
+        self.automation_dialog = None
+        self.tray_icon = None
+        try:
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                self.tray_icon = JugnuTrayIcon(self, self.scheduler)
+                self.tray_icon.show()
+        except Exception:
+            self.tray_icon = None
+
+    def load_stt_prefs(self):
+        auto_punct = True
+        silence_detect = True
+        silence_timeout = DEFAULT_SILENCE_TIMEOUT
+        noise_suppress = True
+        hotkey = DEFAULT_HOTKEY
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if "stt_auto_punctuate" in data:
+                auto_punct = bool(data["stt_auto_punctuate"])
+            if "stt_silence_detection" in data:
+                silence_detect = bool(data["stt_silence_detection"])
+            if "stt_silence_timeout" in data and isinstance(data["stt_silence_timeout"], (int, float)):
+                silence_timeout = max(0.5, min(5.0, float(data["stt_silence_timeout"])))
+            if "stt_noise_suppression" in data:
+                noise_suppress = bool(data["stt_noise_suppression"])
+            if "stt_hotkey" in data and isinstance(data["stt_hotkey"], str) and data["stt_hotkey"].strip():
+                hotkey = data["stt_hotkey"].strip()
+        except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
+            pass
+        return auto_punct, silence_detect, silence_timeout, noise_suppress, hotkey
+
+    def save_settings(self):
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump({
+                    "dark_mode": self.dark_mode,
+                    "voice_enabled": self.voice_enabled,
+                    "language": self.language,
+                    "voice_rate": self.voice_rate,
+                    "voice_volume": self.voice_volume,
+                    "voice_id": self.voice_id,
+                    "stt_auto_punctuate": getattr(self, "stt_auto_punctuate", True),
+                    "stt_silence_detection": getattr(self, "stt_silence_detection", True),
+                    "stt_silence_timeout": getattr(self, "stt_silence_timeout", DEFAULT_SILENCE_TIMEOUT),
+                    "stt_noise_suppression": getattr(self, "stt_noise_suppression", True),
+                    "stt_hotkey": getattr(self, "stt_hotkey", DEFAULT_HOTKEY),
+                }, f)
+        except OSError:
+            pass
+        self.build_ui()
+        if self.chats:
+            self.current_id = self.chats[-1]["id"]  # Reopen most recent saved conversation.
+        else:
+            self.make_draft()
+        self.apply_theme()
+        self.apply_language()
+
+        self.resize_timer = QTimer(self, singleShot=True, interval=60)
+        self.resize_timer.timeout.connect(self.fit_bubbles)
+        self.speech_timer = QTimer(self, interval=200)
+        self.speech_timer.timeout.connect(self.poll_speech)
+        self.speech_timer.start()
+        QTimer.singleShot(250, self, self.warm_up)
+
+    # ---------- Layout ----------
+    def build_ui(self):
+        # Visible text is filled in by apply_language(), so it can be switched at runtime.
+        self.main = tk.Frame(self.root)
+        self.main.pack(fill="both", expand=True)
+
+        self.sidebar = tk.Frame(self.main, width=230)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        self.brand = tk.Label(self.sidebar, text="🤖  JUGNU", font=("Segoe UI", 22, "bold"),
+                              anchor="w", padx=18, pady=18)
+        self.brand.pack(fill="x")
+        self.tagline = tk.Label(self.sidebar, text="Just an Unusually Genius\nNeural Utility",
+                                font=("Segoe UI", 9), justify="left", anchor="w", padx=20)
+        self.tagline.pack(fill="x", pady=(0, 18))
+
+        self.new_btn = Button(self.sidebar, command=self.new_chat,
+                                 font=("Segoe UI", 10, "bold"), relief="flat", pady=12)
+        self.new_btn.pack(fill="x", padx=12, pady=(0, 18))
+
+        self.history_label = tk.Label(self.sidebar, font=("Segoe UI", 9, "bold"),
+                                      anchor="w", padx=18)
+        self.history_label.pack(fill="x")
+
+        self.history_list = tk.Listbox(self.sidebar, relief="flat", borderwidth=0,
+                                       font=("Segoe UI", 9), activestyle="none")
+        self.history_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self.history_list.bind("<<ListboxSelect>>", self.select_chat)
+        self.history_list.bind("<Button-3>", self.show_chat_menu)  # right-click (Windows / Linux)
+        self.history_list.bind("<Button-2>", self.show_chat_menu)  # right-click (macOS)
+
+        self.clear_btn = Button(self.sidebar, command=self.clear_chat,
+                                   relief="flat", pady=10)
+        self.clear_btn.pack(fill="x", padx=12, pady=(4, 8))
+        self.voice_btn = Button(self.sidebar, command=self.toggle_voice,
+                                   relief="flat", pady=10)
+        self.voice_btn.pack(fill="x", padx=12, pady=(0, 8))
+        if not self.tts.available:
+            self.voice_btn.configure(state="disabled")  # pyttsx3 not installed
+        self.voice_settings_btn = Button(self.sidebar, command=self.open_voice_settings,
+                                            relief="flat", pady=10)
+        self.voice_settings_btn.pack(fill="x", padx=12, pady=(0, 8))
+        if not (self.tts.available or self.stt.has_mic or self.stt.has_recognizer):
+            self.voice_settings_btn.configure(state="disabled")
+        self.persona_studio_btn = Button(self.sidebar, command=self.open_persona_studio,
+                                         relief="flat", pady=10)
+        self.persona_studio_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.vault_btn = Button(self.sidebar, command=self.open_vault_dialog,
+                                relief="flat", pady=10)
+        self.vault_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.language_btn = Button(self.sidebar, command=self.toggle_language,
+                                      relief="flat", pady=10)
+        self.language_btn.pack(fill="x", padx=12, pady=(0, 8))
+        self.theme_btn = Button(self.sidebar, command=self.toggle_theme,
+                                   relief="flat", pady=10)
+        self.theme_btn.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.content = tk.Frame(self.main)
+        self.content.pack(side="left", fill="both", expand=True)
+
+        self.header = tk.Frame(self.content, height=64)
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        self.header_title = tk.Label(self.header, font=("Segoe UI", 15, "bold"),
+                                     anchor="w", padx=22)
+        self.header_title.pack(side="left", fill="y")
+        self.status = tk.Label(self.header, font=("Segoe UI", 9, "bold"),
+                               anchor="e", padx=18)
+        self.status.pack(side="right", fill="y")
+        self.export_btn = Button(self.header, command=self.open_export_dialog,
+                                 relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        self.export_btn.pack(side="right", padx=(0, 8), pady=14)
+        self.persona_header_btn = Button(self.header, command=self.show_persona_quick_menu,
+                                         relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        self.persona_header_btn.pack(side="right", padx=(0, 8), pady=14)
+        # Shown only while speech is playing (see poll_speech); packed after status, so it sits left of it.
+        self.stop_btn = Button(self.header, text="⏹  Stop", command=self.stop_speaking,
+                                  relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+
+        self.chat_area = tk.Frame(self.content)
+        self.chat_area.pack(fill="both", expand=True, padx=12, pady=12)
+        self.canvas = tk.Canvas(self.chat_area, highlightthickness=0)
+        self.scrollbar = tk.Scrollbar(self.chat_area, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.messages_frame = tk.Frame(self.canvas)
+        self.canvas_window = self.canvas.create_window((0, 0), window=self.messages_frame, anchor="nw")
+        self.messages_frame.bind("<Configure>", self.on_frame_configure)
+        self.canvas.bind("<Configure>", self.on_canvas_configure)
+        self.canvas.bind_all("<MouseWheel>", self.on_mousewheel)
+        self.canvas.bind_all("<Button-4>", self.on_mousewheel)
+        self.canvas.bind_all("<Button-5>", self.on_mousewheel)
+
+        self.bottom = tk.Frame(self.content)
+        self.bottom.pack(fill="x", padx=12, pady=(0, 12))
+
+        self.hud_container = tk.Frame(self.bottom)
+        self.waveform_hud = WaveformHUD(self.hud_container, on_cancel=self.cancel_dictation)
+        self.waveform_hud.pack(fill="x", expand=True)
+
+        self.input_row = tk.Frame(self.bottom)
+        self.input_row.pack(fill="x", expand=True)
+
+        self.input_box = tk.Text(self.input_row, height=2, wrap="word", font=("Segoe UI", 11),
+                                 relief="flat", padx=10, pady=10, undo=True)
+        self.input_box.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.input_box.bind("<Control-Return>", self.send_message)
+        self.input_box.bind("<Return>", self.send_message)
+        self.input_box.bind("<Shift-Return>", lambda event: None)
+
+        self.tasks = []  # background requests that are still running
+        self.closed = False
+        self.attachments: list[AttachedDocument] = []
         self.attached_images: list[dict] = []
         self.current_model = self.load_model_setting()
 
@@ -1823,6 +2058,54 @@ class JugnuWindow(QMainWindow):
         return core.DARK if self.dark_mode else core.LIGHT
 
     def apply_theme(self):
+        c = self.colors
+        widgets = [
+            (self.root, c["bg"]), (self.main, c["bg"]), (self.sidebar, c["sidebar"]),
+            (self.content, c["bg"]), (self.header, c["accent"]), (self.chat_area, c["bg"]),
+            (self.canvas, c["bg"]), (self.messages_frame, c["bg"]), (self.bottom, c["bg"]),
+            (self.input_row, c["bg"]), (self.hud_container, c["bg"])
+        ]
+        for widget, color in widgets:
+            widget.configure(bg=color)
+        for widget in [self.brand, self.tagline, self.history_label]:
+            widget.configure(bg=c["sidebar"], fg=c["text"])
+        self.brand.configure(fg=c["accent"])
+        self.tagline.configure(fg=c["muted"])
+        self.history_label.configure(fg=c["muted"])
+        self.header_title.configure(bg=c["accent"], fg="white")
+        self.status.configure(bg=c["accent"], fg="#D1FAE5")
+        self.stop_btn.configure(bg=c["accent2"], fg="white", activebackground=c["danger"],
+                                activeforeground=c["accent2"], cursor="hand2")
+        self.export_btn.configure(bg=c["accent2"], fg="white", activebackground=c["accent"],
+                                  activeforeground="white", cursor="hand2")
+        self.persona_header_btn.configure(bg=c["panel"], fg=c["text"], activebackground=c["border"],
+                                          activeforeground=c["text"], cursor="hand2")
+        self.history_list.configure(bg=c["sidebar"], fg=c["text"],
+                                    selectbackground=c["accent"], selectforeground="white")
+        for btn in [self.new_btn, self.theme_btn, self.voice_btn, self.language_btn,
+                    self.voice_settings_btn, self.persona_studio_btn, self.vault_btn]:
+                    self.voice_settings_btn, self.persona_studio_btn]:
+        self.history_list.configure(bg=c["sidebar"], fg=c["text"],
+                                    selectbackground=c["accent"], selectforeground="white")
+        for btn in [self.new_btn, self.theme_btn, self.voice_btn, self.language_btn,
+                    self.voice_settings_btn]:
+            btn.configure(bg=c["accent"], fg="white", activebackground=c["accent2"],
+                          activeforeground="white", cursor="hand2")
+        self.voice_btn.configure(text=self.voice_button_text())
+        self.clear_btn.configure(bg=c["danger"], fg=c["accent2"], activebackground=c["danger"],
+                                 activeforeground=c["text"], cursor="hand2")
+        self.input_box.configure(bg=c["entry"], fg=c["text"], insertbackground=c["text"])
+        mic_bg = c["accent2"] if self.stt.is_listening else c["accent"]
+        self.mic_btn.configure(bg=mic_bg, fg="white", activebackground=c["accent2"],
+                               activeforeground="white", cursor="hand2")
+        self.waveform_hud.set_theme(c)
+        self.send_btn.configure(bg=c["accent"], fg="white", activebackground=c["accent2"],
+                                activeforeground="white", cursor="hand2")
+        self.theme_btn.configure(text=self.theme_button_text())
+        self.update_voice_window()
+        self.refresh_history_list()
+        self.display_chat()
+        QApplication.instance().setStyleSheet(load_stylesheet(self.dark_mode))
         app = QApplication.instance()
         if app:
             app.setStyleSheet(load_stylesheet(self.dark_mode))
@@ -2397,6 +2680,31 @@ class JugnuWindow(QMainWindow):
             return self.draft_chat
         return self.find_chat(self.current_id)
 
+    def apply_language(self):
+        # Set every piece of visible text from the strings dictionary.
+        self.new_btn.configure(text=self.t("new_chat_btn"))
+        self.history_label.configure(text=self.t("history_label"))
+        self.clear_btn.configure(text=self.t("clear_chat_btn"))
+        self.voice_btn.configure(text=self.voice_button_text())
+        self.voice_settings_btn.configure(text=self.t("voice_settings_btn"))
+        self.persona_studio_btn.configure(text=self.t("persona_studio_btn"))
+        self.update_voice_window()
+        self.update_persona_ui()
+        self.update_vault_ui()
+        self.update_voice_window()
+        self.language_btn.configure(text=self.t("language_btn", name=self.t("language_name")))
+        self.theme_btn.configure(text=self.theme_button_text())
+        self.header_title.configure(text=self.t("header_title"))
+        self.export_btn.configure(text=self.t("export_btn"))
+        self.send_btn.configure(text=self.t("send_btn"))
+        self.mic_btn.configure(text=self.mic_button_text())
+        self.waveform_hud.set_texts(
+            status_text=self.t("mic_hud_listening"),
+            transcribing_text=self.t("mic_hud_transcribing"),
+            cancel_text=self.t("mic_cancel_btn")
+        )
+        key, kwargs = self._status
+        self.set_status(key, **kwargs)
     def find_chat(self, chat_id):
         return next((c for c in self.chats if c.get("id") == chat_id), None)
 
