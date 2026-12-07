@@ -22,11 +22,47 @@ from typing import Any
 EXPORT_FORMATS = ("md", "html", "json", "txt")
 
 
+def _validate_chat(chat: dict[str, Any]) -> dict[str, Any]:
+    """Validate the chat container and normalize optional top-level fields."""
+    if not isinstance(chat, dict):
+        raise TypeError("chat must be a dictionary")
+
+    messages = chat.get("messages", [])
+    if messages is None:
+        raise TypeError("messages must be a list")
+    if not isinstance(messages, list):
+        raise TypeError("messages must be a list")
+
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise TypeError(f"message at index {index} must be a dictionary")
+
+    return chat
+
+
+def _safe_title(chat: dict[str, Any]) -> str:
+    title = chat.get("title")
+    if title is None:
+        return "New Chat"
+    return str(title).strip() or "New Chat"
+
+
+def _safe_messages(chat: dict[str, Any]) -> list[dict[str, Any]]:
+    return chat.get("messages", [])
+
+
+def _safe_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value)
+
+
 def export_to_markdown(chat: dict[str, Any], output_path: str | Path | None = None) -> str:
     """Export a conversation dictionary to GitHub-Flavored Markdown."""
-    title = chat.get("title", "New Chat").strip()
-    chat_id = chat.get("id", "")
-    messages = chat.get("messages", [])
+    _validate_chat(chat)
+    title = _safe_title(chat)
+    chat_id = _safe_text(chat.get("id", ""))
+    messages = _safe_messages(chat)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     lines = [
@@ -48,8 +84,8 @@ def export_to_markdown(chat: dict[str, Any], output_path: str | Path | None = No
 
     for idx, msg in enumerate(messages, 1):
         role = msg.get("role", "user")
-        content = msg.get("content", "").strip()
-        time_text = msg.get("time", "")
+        content = _safe_text(msg.get("content", "")).strip()
+        time_text = _safe_text(msg.get("time", ""))
         time_suffix = f" • *{time_text}*" if time_text else ""
 
         if role == "user":
@@ -75,6 +111,7 @@ def export_to_markdown(chat: dict[str, Any], output_path: str | Path | None = No
 
 def export_to_json(chat: dict[str, Any], output_path: str | Path | None = None) -> str:
     """Export a conversation dictionary to clean formatted JSON."""
+    _validate_chat(chat)
     payload = dict(chat)
     payload["_export_metadata"] = {
         "version": "1.0",
@@ -92,8 +129,9 @@ def export_to_json(chat: dict[str, Any], output_path: str | Path | None = None) 
 
 def export_to_text(chat: dict[str, Any], output_path: str | Path | None = None) -> str:
     """Export a conversation dictionary to plain text transcript."""
-    title = chat.get("title", "New Chat").strip()
-    messages = chat.get("messages", [])
+    _validate_chat(chat)
+    title = _safe_title(chat)
+    messages = _safe_messages(chat)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     lines = [
@@ -106,8 +144,9 @@ def export_to_text(chat: dict[str, Any], output_path: str | Path | None = None) 
 
     for msg in messages:
         role = "You" if msg.get("role") == "user" else "JUGNU"
-        time_text = f" ({msg.get('time')})" if msg.get("time") else ""
-        content = msg.get("content", "").strip()
+        time_value = _safe_text(msg.get("time", ""))
+        time_text = f" ({time_value})" if time_value else ""
+        content = _safe_text(msg.get("content", "")).strip()
         lines.append(f"[{role}]{time_text}:")
         lines.append(content)
         lines.append("-" * 40)
@@ -131,8 +170,9 @@ def export_to_html(
     Export a conversation dictionary to a self-contained, responsive,
     standalone HTML5 document.
     """
-    title = chat.get("title", "New Chat").strip()
-    messages = chat.get("messages", [])
+    _validate_chat(chat)
+    title = _safe_title(chat)
+    messages = _safe_messages(chat)
     now_str = datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
 
     # Colors
@@ -149,8 +189,8 @@ def export_to_html(
     messages_html = []
     for msg in messages:
         role = msg.get("role", "user")
-        raw_content = msg.get("content", "")
-        time_text = msg.get("time", "")
+        raw_content = _safe_text(msg.get("content", ""))
+        time_text = _safe_text(msg.get("time", ""))
         is_error = msg.get("is_error", False)
 
         is_user = role == "user"
@@ -359,6 +399,9 @@ def export_to_html(
 
 def _format_html_content(raw: str) -> str:
     """Format markdown-style text, code blocks, and inline code into safe HTML."""
+    if raw is None:
+        return ""
+    raw = _safe_text(raw)
     if not raw:
         return ""
 
