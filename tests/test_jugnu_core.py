@@ -90,7 +90,7 @@ def test_ask_ollama_skips_failure_notices_and_keeps_ten_turns():
         assert core.ask_ollama(chat, "en") == ("OK", False)
     sent = post.call_args.kwargs["json"]["messages"]
     assert sent[0]["role"] == "system"
-    assert [m["content"] for m in sent[1:]] == [str(i) for i in range(2, 12)]
+    assert [m["content"] for m in sent[1:]] == ["11"]  # Orphan user messages are not complete turns.
 
 
 @pytest.mark.parametrize(("failure", "key"), [
@@ -101,7 +101,7 @@ def test_ask_ollama_skips_failure_notices_and_keeps_ten_turns():
 ])
 def test_ask_ollama_failures_become_error_notices(failure, key):
     with patch.object(core.requests, "post", side_effect=[failure]):
-        assert core.ask_ollama({"messages": []}, "en") == (get_string("en", key), True)
+        assert core.ask_ollama({"messages": [{"role": "user", "content": "hi"}]}, "en") == (get_string("en", key), True)
 
 
 def test_render_html_keeps_code_exact_and_escapes_text():

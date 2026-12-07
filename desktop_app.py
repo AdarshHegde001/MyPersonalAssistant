@@ -130,6 +130,8 @@ from context_ingest import (
     AttachedDocument,
     AttachmentError,
     assemble_prompt_with_attachments,
+    pack_request_context,
+    ContextTooLarge,
     ingest_file,
 )
 from strings import build_system_prompt, get_string, next_language, normalize_language
@@ -4844,7 +4846,14 @@ class JugnuWindow(QMainWindow):
         persona_id = saved_chat.get("persona_id", self.current_persona_id)
         persona = self.persona_manager.get_persona(persona_id)
         sys_prompt = build_system_prompt(language, local_datetime_text(), persona_prompt=persona.system_prompt)
-        messages = build_messages(sys_prompt, saved_chat.get("messages", []))
+        try:
+            messages, receipt = pack_request_context(
+                sys_prompt, saved_chat.get("messages", []), model=chat["model"],
+                context_tokens=persona.num_ctx or 4096, output_tokens=256)
+        except ContextTooLarge as error:
+            self.root.after(0, lambda: self.finish_answer(str(error), chat_id, is_error=True))
+            return
+        self.root.after(0, lambda: self.status.setText("• " + receipt.summary()))
         # The request itself is shared with the command-line version (core.py); the wording
         # of each failure below is this window's own, so it can be translated.
         model_options = {"num_predict": 256, "temperature": persona.temperature}
