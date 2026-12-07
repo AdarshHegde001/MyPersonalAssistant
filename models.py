@@ -91,6 +91,7 @@ class ModelInfo:
             family=str(family),
             quantization_level=str(quantization_level),
             modified_at=str(modified_at),
+            context_tokens=context_tokens,
         )
 
 
