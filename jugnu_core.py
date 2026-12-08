@@ -13,6 +13,8 @@ from datetime import datetime
 
 import requests
 
+from context_ingest import ContextTooLarge, pack_request_context
+
 from analytics import parse_ollama_metrics
 from strings import build_system_prompt, get_string, normalize_language
 from tts import DEFAULT_RATE, DEFAULT_VOLUME, RATE_MIN, RATE_MAX, clamp
@@ -336,7 +338,7 @@ def local_answer(text, language):
     return None
 
 
-def model_messages(chat, language, persona=None):
+def model_messages(chat, language, persona=None, *, model=None, context_tokens=None):
     """The messages sent to Ollama: the system prompt plus recent turns, without failure notices."""
     if persona is None and isinstance(chat, dict) and chat.get("persona"):
         try:
@@ -344,21 +346,13 @@ def model_messages(chat, language, persona=None):
             persona = get_persona(chat["persona"])
         except Exception:
             persona = None
-    # Keep recent context only, to reduce prompt size and improve latency.
-    recent = [
-        m for m in chat.get("messages", [])
-        if not (m["role"] == "assistant" and m.get("is_error") is True)
-    ][-10:]
-    messages = [{
-        "role": "system",
-        "content": build_system_prompt(language, local_datetime_text(), persona=persona)
-    }]
-    for m in recent:
-        item = {"role": m["role"], "content": m["content"]}
-        if m.get("images"):
-            item["images"] = m["images"]
-        messages.append(item)
+    chosen_model = model or chat.get("model") or MODEL
+    window = context_tokens or getattr(persona, "num_ctx", None) or chat.get("num_ctx") or 4096
+    messages, _receipt = pack_request_context(
+        build_system_prompt(language, local_datetime_text(), persona=persona),
+        chat.get("messages", []), model=chosen_model, context_tokens=window)
     return messages
+
 
 
 class OllamaReply(tuple):
@@ -393,7 +387,7 @@ def ask_ollama(chat, language, persona=None, model=None):
                 pass
         response = requests.post(OLLAMA_URL, json={
             "model": chosen_model,
-            "messages": model_messages(chat, language, persona=persona),
+            "messages": model_messages(chat, language, persona=persona, model=chosen_model),
             "stream": False,
             "keep_alive": "10m",
             "options": {"num_predict": 256, "temperature": temp}
@@ -405,6 +399,8 @@ def ask_ollama(chat, language, persona=None, model=None):
             return OllamaReply((get_string(language, "error_empty_reply"), True))
         metrics = parse_ollama_metrics(data)
         return OllamaReply((answer, False), metrics=metrics)
+    except ContextTooLarge as error:
+        return OllamaReply((str(error), True))
     except InvalidOllamaResponse:
         return OllamaReply((get_string(language, "error_invalid_response"), True))
     except requests.Timeout:

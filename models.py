@@ -48,6 +48,7 @@ class ModelInfo:
     family: str = ""
     quantization_level: str = ""
     modified_at: str = ""
+    context_tokens: int | None = None
 
     @property
     def display_name(self) -> str:
@@ -69,6 +70,7 @@ class ModelInfo:
             "family": self.family,
             "quantization_level": self.quantization_level,
             "modified_at": self.modified_at,
+            "context_tokens": self.context_tokens,
         }
 
     @classmethod
@@ -80,6 +82,8 @@ class ModelInfo:
         family = details.get("family") or data.get("family") or ""
         quantization_level = details.get("quantization_level") or data.get("quantization_level") or ""
         modified_at = data.get("modified_at") or ""
+        raw_context = details.get("context_length") or data.get("context_length")
+        context_tokens = int(raw_context) if str(raw_context).isdigit() and int(raw_context) > 0 else None
         return cls(
             name=name,
             size=int(size) if isinstance(size, (int, float, str)) and str(size).isdigit() else 0,
@@ -87,6 +91,7 @@ class ModelInfo:
             family=str(family),
             quantization_level=str(quantization_level),
             modified_at=str(modified_at),
+            context_tokens=context_tokens,
         )
 
 

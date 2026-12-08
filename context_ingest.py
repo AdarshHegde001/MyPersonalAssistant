@@ -266,3 +266,127 @@ def assemble_prompt_with_attachments(
     if clean_text:
         return f"{context_block}\n\nUser Inquiry:\n{clean_text}"
     return f"{context_block}\n\nPlease review and explain the attached file(s) above."
+
+
+@dataclass(frozen=True)
+class ContextReceipt:
+    model: str
+    estimated_input_tokens: int
+    input_budget: int
+    included_turns: tuple[int, ...]
+    omitted_turns: tuple[int, ...]
+    attachment_ranges: tuple[tuple[str, int, int], ...]
+    omitted_attachments: tuple[str, ...]
+
+    def summary(self) -> str:
+        parts = [f"Context estimate {self.estimated_input_tokens}/{self.input_budget} tokens"]
+        if self.omitted_turns:
+            parts.append(f"{len(self.omitted_turns)} older turns omitted")
+        if self.attachment_ranges or self.omitted_attachments:
+            parts.append(f"{len(self.attachment_ranges)} attachment ranges included, {len(self.omitted_attachments)} omitted")
+        return "; ".join(parts) + ". Estimates are conservative, not exact tokenizer counts."
+
+
+class ContextTooLarge(AttachmentError):
+    """Mandatory system prompt or active question cannot fit the selected model."""
+
+
+def estimate_context_tokens(text: str) -> int:
+    """Conservative UTF-8 approximation; callers may inject a model estimator."""
+    import math
+    return math.ceil(len(text.encode("utf-8")) / 3) + 8
+
+
+def pack_request_context(system_prompt, history, *, model="unknown", context_tokens=4096,
+                         output_tokens=256, estimator=None):
+    """Pack a request without changing stored history. Only complete older turns survive.
+
+    The active question and system prompt are mandatory. Attachment blocks already
+    embedded by the desktop composer are budgeted independently of that question.
+    """
+    if not isinstance(context_tokens, int) or not isinstance(output_tokens, int) or output_tokens < 1:
+        raise ValueError("Context and output budgets must be positive integers")
+    estimate = estimator or estimate_context_tokens
+    budget = context_tokens - output_tokens - 128  # framing/tool margin
+    if budget <= 0:
+        raise ContextTooLarge("Reduce the reserved output or select a larger context window.")
+    valid = [m for m in history if m.get("role") in ("user", "assistant") and
+             not (m.get("role") == "assistant" and m.get("is_error"))]
+    if not valid or valid[-1]["role"] != "user":
+        raise ContextTooLarge("Enter a question before sending a request.")
+    active = dict(valid[-1]); older = valid[:-1]
+    full = active.get("content", "")
+    question = full
+    blocks = []
+    if full.startswith("[Attached File:"):
+        if "\n\nUser Inquiry:\n" in full:
+            attachment_text, question = full.rsplit("\n\nUser Inquiry:\n", 1)
+        elif "\n\nPlease review and explain the attached file(s) above." in full:
+            attachment_text, tail = full.rsplit("\n\nPlease review and explain the attached file(s) above.", 1)
+            question = "Please review and explain the attached file(s) above." + tail
+        else:
+            attachment_text = ""
+        if attachment_text:
+            blocks = attachment_text.split("\n\n[Attached File:")
+            blocks = [b if b.startswith("[Attached File:") else "[Attached File:" + b for b in blocks]
+    active["content"] = question
+    def cost(message):
+        return estimate(message.get("content", "")) + 4 + 1024 * len(message.get("images", []))
+    system = {"role": "system", "content": system_prompt}
+    mandatory = cost(system) + cost(active)
+    if mandatory > budget:
+        raise ContextTooLarge("The persona or current question exceeds this model's context. Shorten the input or choose a larger context window.")
+    remaining = budget - mandatory
+    turns = []
+    index = 0
+    while index + 1 < len(older):
+        first, second = older[index:index + 2]
+        if first["role"] == "user" and second["role"] == "assistant":
+            turns.append((index, [dict(first), dict(second)]))
+            index += 2
+        else:
+            index += 1
+    chosen = []
+    omitted = []
+    for turn_index, pair in reversed(turns):
+        size = sum(cost(message) for message in pair)
+        if size <= remaining:
+            chosen.append((turn_index, pair)); remaining -= size
+        else:
+            omitted.append(turn_index)
+    chosen.reverse()
+    attachment_ranges = []
+    omitted_attachments = []
+    attachment_parts = []
+    for block in blocks:
+        name = block.split("\n", 1)[0].removeprefix("[Attached File: ").split(" (", 1)[0]
+        prefix = "\n\n" if attachment_parts else ""
+        whole = prefix + block
+        if estimate(whole) + 4 <= remaining:
+            attachment_parts.append(block); remaining -= estimate(whole) + 4
+            attachment_ranges.append((name, 0, len(block)))
+            continue
+        marker = "\n[... remainder omitted by request budget ...]"
+        low, high = 0, len(block)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if estimate(prefix + block[:middle] + marker) + 4 <= remaining:
+                low = middle
+            else:
+                high = middle - 1
+        if low > len(block.split("\n", 1)[0]) + 3:
+            attachment_parts.append(block[:low] + marker)
+            attachment_ranges.append((name, 0, low))
+            remaining -= estimate(prefix + attachment_parts[-1]) + 4
+        else:
+            omitted_attachments.append(name)
+    if attachment_parts:
+        active["content"] = "\n\n".join(attachment_parts) + "\n\nUser Inquiry:\n" + question
+    messages = [system] + [message for _, pair in chosen for message in pair] + [active]
+    total = sum(cost(message) for message in messages)
+    if total > budget:
+        # Cost of the combined attachment wrapper can differ from individual costs.
+        raise ContextTooLarge("Request context estimate exceeds the selected model budget.")
+    receipt = ContextReceipt(model, total, budget, tuple(i for i, _ in chosen),
+                             tuple(sorted(omitted)), tuple(attachment_ranges), tuple(omitted_attachments))
+    return messages, receipt
