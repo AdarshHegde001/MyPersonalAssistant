@@ -740,23 +740,6 @@ class JugnuApp:
             else:
                 with open(HISTORY_FILE, "r", encoding="utf-8") as history_file:
                     data = json.load(history_file)
-        self.root.after(250, self.warm_up)
-        self.poll_speech()
-        self.poll_stt()
-        self.poll_vault()
-        if self.vault.is_vault_enabled() and self.vault.is_locked:
-            self.root.after(350, self.open_unlock_vault_dialog)
-
-    def load_history(self):
-        """Load valid, non-empty conversations from the history file or vault."""
-        try:
-            if getattr(self, "vault", None) and self.vault.is_vault_enabled():
-                if self.vault.is_locked or not self.vault.current_passphrase:
-                    return []
-                data = self.vault.load_chats()
-            else:
-                with open(HISTORY_FILE, "r", encoding="utf-8") as history_file:
-                    data = json.load(history_file)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return []
 
@@ -844,17 +827,6 @@ class InputBox(QPlainTextEdit):
     """The message box. Enter sends; Shift+Enter starts a new line."""
     submitted = Signal()
 
-        if getattr(self, "vault", None) and self.vault.is_vault_enabled():
-            if not self.vault.is_locked and self.vault.current_passphrase:
-                try:
-                    self.vault.save_chats(saved_chats)
-                except Exception as error:
-                    self.set_status("status_save_error", error=error)
-            return
-
-        history_path = os.path.abspath(HISTORY_FILE)
-        history_dir = os.path.dirname(history_path)
-        temp_path = None
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
             self.submitted.emit()
@@ -2098,11 +2070,6 @@ class JugnuWindow(QMainWindow):
                                     selectbackground=c["accent"], selectforeground="white")
         for btn in [self.new_btn, self.theme_btn, self.voice_btn, self.language_btn,
                     self.voice_settings_btn, self.persona_studio_btn, self.vault_btn]:
-                    self.voice_settings_btn, self.persona_studio_btn]:
-        self.history_list.configure(bg=c["sidebar"], fg=c["text"],
-                                    selectbackground=c["accent"], selectforeground="white")
-        for btn in [self.new_btn, self.theme_btn, self.voice_btn, self.language_btn,
-                    self.voice_settings_btn]:
             btn.configure(bg=c["accent"], fg="white", activebackground=c["accent2"],
                           activeforeground="white", cursor="hand2")
         self.voice_btn.configure(text=self.voice_button_text())
@@ -5074,3 +5041,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
